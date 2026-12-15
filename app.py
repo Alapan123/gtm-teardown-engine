@@ -95,20 +95,21 @@ def web_search(query, limit=3):
     return results
 
 
-def deep_research(names, source_list, max_pages=10):
-    topics = [
-        "services products how it works", "pricing fees cost packages", "customer reviews complaints",
-        "brand positioning value proposition", "advertising campaigns marketing", "news funding expansion",
-        "careers hiring strategy", "partnerships customers case study",
-    ]
+def deep_research(names, source_list, max_pages=10, on_update=None):
+    topics = ["services pricing reviews brand positioning advertising news expansion customers"]
     found, seen = [], {s["url"].split("#")[0].rstrip("/") for s in source_list}
+    total_queries = len(names) * len(topics)
+    query_number = 0
     for name in names:
         for topic in topics:
+            query_number += 1
             query = f'"{name}" {topic}'
             try:
                 results = web_search(query, limit=4)
             except requests.RequestException:
                 found.append(f"Search unavailable for: {query}")
+                if on_update:
+                    on_update(f"Searched {query_number}/{total_queries}: no results (search unavailable).", found)
                 continue
             for item in results:
                 url = item["url"].split("#")[0]
@@ -126,20 +127,29 @@ def deep_research(names, source_list, max_pages=10):
                         except requests.RequestException:
                             pass
                     found.append(f"[{sid}] {item['title']} | {item['snippet'][:350]} | Extract: {page_text} | {url}")
+            if on_update:
+                on_update(f"Searched {query_number}/{total_queries}: {query}", found)
     return found
 
 
-def call_gemini(api_key, prompt):
-    endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": 3000},
-    }
+def call_model(provider, api_key, prompt):
+    if provider == "Groq":
+        endpoint = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        body = {"model": "openai/gpt-oss-20b", "messages": [{"role": "user", "content": prompt}], "response_format": {"type": "json_object"}, "max_completion_tokens": 3000, "temperature": 0.2}
+    elif provider == "Claude":
+        endpoint = "https://api.anthropic.com/v1/messages"
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+        body = {"model": "claude-sonnet-4-6", "max_tokens": 3000, "messages": [{"role": "user", "content": prompt}]}
+    else:
+        endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
+        headers = {"Content-Type": "application/json", "X-goog-api-key": api_key}
+        body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": 3000}}
     for attempt in range(3):
         try:
             response = requests.post(
                 endpoint,
-                headers={"Content-Type": "application/json", "X-goog-api-key": api_key},
+                headers=headers,
                 json=body,
                 timeout=(15, 180),
             )
@@ -148,17 +158,16 @@ def call_gemini(api_key, prompt):
                 continue
             response.raise_for_status()
             payload = response.json()
-            content = payload["candidates"][0]["content"]["parts"][0]["text"]
+            content = (payload["choices"][0]["message"]["content"] if provider == "Groq" else payload["content"][0]["text"] if provider == "Claude" else payload["candidates"][0]["content"]["parts"][0]["text"])
             try:
                 return parse_json_response(content)
             except json.JSONDecodeError:
-                repair_body = {
-                    "contents": [{"parts": [{"text": "Repair the following into one complete valid JSON object. Preserve its information, do not add commentary, and close any truncated structures as best as possible.\n\n" + content[:18000]}]}],
-                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0, "maxOutputTokens": 3500},
-                }
-                repair = requests.post(endpoint, headers={"Content-Type": "application/json", "X-goog-api-key": api_key}, json=repair_body, timeout=(15, 180))
+                repair_text = "Repair this as a complete valid JSON object. Return JSON only.\n\n" + content[:18000]
+                repair_body = ({"model": "openai/gpt-oss-20b", "messages": [{"role": "user", "content": repair_text}], "response_format": {"type": "json_object"}, "max_completion_tokens": 3500} if provider == "Groq" else {"model": "claude-sonnet-4-6", "max_tokens": 3500, "messages": [{"role": "user", "content": repair_text}]} if provider == "Claude" else {"contents": [{"parts": [{"text": repair_text}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0, "maxOutputTokens": 3500}})
+                repair = requests.post(endpoint, headers=headers, json=repair_body, timeout=(15, 180))
                 repair.raise_for_status()
-                repaired = repair.json()["candidates"][0]["content"]["parts"][0]["text"]
+                repair_payload = repair.json()
+                repaired = (repair_payload["choices"][0]["message"]["content"] if provider == "Groq" else repair_payload["content"][0]["text"] if provider == "Claude" else repair_payload["candidates"][0]["content"]["parts"][0]["text"])
                 try:
                     return parse_json_response(repaired)
                 except json.JSONDecodeError as exc:
@@ -203,8 +212,15 @@ def report_markdown(company, report, sources):
 
 with st.sidebar:
     st.header("Research setup")
-    api_key = st.text_input("Gemini API key", type="password", help="Used for this session only; enter your own key.")
-    st.caption("The app sends research text to Gemini to generate the analysis. Your key is not saved by this app.")
+    provider = st.selectbox("AI provider", ["Groq", "Gemini", "Claude API"], help="Claude Pro does not include Claude API usage; Anthropic API billing is separate.")
+    provider = "Claude" if provider == "Claude API" else provider
+    api_label = {"Groq": "Groq API key", "Gemini": "Gemini API key", "Claude": "Claude API key"}[provider]
+    api_key = st.text_input(api_label, type="password", help="Used for this session only; enter your own key.")
+    st.caption(f"Research text is sent to {provider} to generate the analysis. The key is not saved by this app.")
+    if provider == "Groq":
+        st.markdown("Get a key at [console.groq.com/keys](https://console.groq.com/keys). Free-tier limits apply.")
+    elif provider == "Claude":
+        st.markdown("Get an API key at [console.anthropic.com](https://console.anthropic.com/). API usage is billed separately from Claude Pro.")
 
 with st.form("research_form"):
     company = st.text_input("Target company or product", placeholder="e.g., Acme")
@@ -234,6 +250,13 @@ if submitted:
         source = {"title": site["title"] or company, "url": normalized_url}
         source_list = [source]
         competitor_evidence = []
+        output = st.container()
+        with output:
+            st.subheader("Live output")
+            status = st.status("Starting research…", expanded=True)
+            live_findings = st.empty()
+            live_summaries = []
+        status.write("Fetching the target company website…")
         for idx, (name, raw_url) in enumerate([(competitors, competitor_url), (competitor2, competitor2_url)], start=1):
             name = name.strip()
             normalized_comp_url = clean_url(raw_url) if raw_url.strip() else ""
@@ -246,33 +269,25 @@ if submitted:
                     comp_source_id = f"S{len(source_list) + 1}"
                     source_list.append({"title": comp_site["title"] or name or normalized_comp_url, "url": normalized_comp_url})
                     competitor_evidence.append(f"Competitor {name or comp_site['title']} [{comp_source_id}] — {normalized_comp_url}\nPage title: {comp_site['title']}\nDescription: {comp_site['description']}\nPage text: {comp_site['text'][:5000]}")
+                    status.write(f"Read competitor {name or comp_site['title']}: {len(comp_site['text'])} characters gathered from {normalized_comp_url}")
+                    live_summaries.append(f"**{name or comp_site['title']} — preliminary page extract:** {comp_site['description'] or comp_site['text'][:700]}")
+                    live_findings.markdown("\n\n".join(live_summaries))
                 except requests.RequestException as exc:
                     st.warning(f"Could not read competitor {name or normalized_comp_url}: {exc}")
+                    status.write(f"Competitor site blocked or unavailable: {name or normalized_comp_url}; will rely on searchable public sources where possible.")
             elif name:
                 competitor_evidence.append(f"Competitor name supplied without website: {name}. No source evidence available.")
         names = [n.strip() for n in [competitors, competitor2] if n.strip()]
         competitor_context = "\n\n".join(competitor_evidence) or "No competitor website evidence supplied."
-        search_findings = deep_research([company.strip()] + names, source_list)
-        # Summarize source batches independently before the final report synthesis.
-        batches = [search_findings[i:i + 5] for i in range(0, min(len(search_findings), 40), 5)]
-        batch_summaries = []
-        if batches:
-            progress = st.progress(0, text="Reviewing research in short batches…")
-            for index, batch in enumerate(batches, start=1):
-                batch_prompt = (
-                    "Extract concise, evidence-based marketing findings from this source batch. "
-                    "Keep the source IDs exactly as given. Separate confirmed statements from uncertain snippets. "
-                    "Return JSON with keys: findings (array of objects with claim, source_ids, confidence), "
-                    "contradictions (array), and open_questions (array). Do not infer unsupported facts.\n\n"
-                    + "\n\n".join(batch)[:7000]
-                )
-                try:
-                    batch_summaries.append(call_gemini(api_key, batch_prompt))
-                except Exception as exc:
-                    batch_summaries.append({"findings": [], "open_questions": [f"Batch {index} could not be analyzed: {exc}"]})
-                progress.progress(index / len(batches), text=f"Reviewed research batch {index} of {len(batches)}")
-            progress.empty()
-        search_context = json.dumps(batch_summaries, ensure_ascii=False)[:12000]
+        status.write("Target site read. Starting focused searches across company and competitor topics…")
+        def update_search(message, findings):
+            status.write(message)
+            recent = findings[-4:]
+            if recent:
+                live_findings.markdown("\n\n".join(live_summaries + ["**Recent search leads (preliminary):**"] + [f"- {x[:550]}" for x in recent]))
+        search_findings = deep_research([company.strip()] + names, source_list, max_pages=4, on_update=update_search)
+        status.write(f"Search complete: {len(search_findings)} leads collected across {len(source_list)} sources.")
+        search_context = "\n".join(search_findings[:20])[:10000]
         meta_ads_links = [f"https://www.facebook.com/ads/library/?active_status=all&ad_type=ALL&country=IN&q={quote_plus(n)}" for n in [company.strip()] + names]
         prompt = f'''You are a careful marketing strategist and go-to-market analyst. Build a decision-useful marketing audit from evidence, not a generic SWOT. Do not invent facts, prices, customer views, campaign performance, or market size. Mark unknowns explicitly. Separate direct company claims, third-party evidence, and hypotheses; cite supplied source IDs such as [S1]. Search snippets are leads, not verified facts. Return valid JSON only with keys executive_summary (string), market_and_category (string: category context, demand drivers, market structure and limits of available evidence), segments_and_jobs (string: buyer, user, influencer, needs and buying triggers), target_icp (string), value_proposition (string), brand_analysis (string covering promise, personality, proof, trust and consistency), positioning (string covering frame of reference, points of parity, differentiation and alternatives), product_and_service (string: portfolio, packaging, service experience and gaps), pricing_analysis (string: model, transparency, affordability and evidence gaps), channels_and_distribution (string: acquisition, sales, access and delivery channels), customer_journey (string: awareness through consideration, conversion, onboarding, service, repeat and referral; identify friction), advertising_analysis (string: observable channels, creative themes, offers, calls to action, Meta Ad Library observations only if supported, and evidence gaps), retention_and_growth (string: cross-sell, repeat, referral and lifecycle opportunities), measurement_plan (array of objects with objective, metric, definition, cadence), swot (object with strengths, weaknesses, opportunities, threats arrays), competitor_matrix (array of objects with company, pricing, differentiator, target_segment, evidence_status), gtm_recommendations (array of objects with issue, evidence, recommendation, steps, expected_impact, metric_to_track, timeframe, confidence), and evidence_gaps (array of strings). Prioritize the 3-5 highest impact practical fixes. Avoid recommending metrics without definitions or attribution caveats. Compare target against competitors: {names or ['No competitors supplied']}. Do not imply ad performance access.
 
@@ -291,14 +306,16 @@ Competitor evidence:
 '''
         with st.spinner("Generating the tear-down…"):
             try:
-                report = call_gemini(api_key, prompt)
+                status.write("Compiling preliminary findings into the full marketing report…")
+                report = call_model(provider, api_key, prompt)
                 st.session_state["report"] = report
                 st.session_state["company"] = company.strip()
                 st.session_state["sources"] = source_list
                 st.session_state["meta_ads_links"] = meta_ads_links
+                status.update(label="Research complete — report ready", state="complete", expanded=False)
             except requests.HTTPError as exc:
                 detail = exc.response.text[:500] if exc.response is not None else str(exc)
-                st.error(f"Gemini returned HTTP {exc.response.status_code if exc.response is not None else 'error'}: {detail}")
+                st.error(f"{provider} returned HTTP {exc.response.status_code if exc.response is not None else 'error'}: {detail}")
             except (requests.RequestException, RuntimeError, KeyError, IndexError, json.JSONDecodeError) as exc:
                 st.error(f"Report generation failed: {exc}")
 
